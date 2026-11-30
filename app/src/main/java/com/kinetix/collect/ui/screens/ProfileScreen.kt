@@ -273,10 +273,8 @@ fun ProfileScreen(
             title = { Text("关于 KinetixCollect", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Text(
-                    text = "版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})
-" +
-                        "架构：Kotlin + Jetpack Compose + Room + DataStore + Android BLE
-" +
+                    text = "版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n" +
+                        "架构：Kotlin + Jetpack Compose + Room + DataStore + Android BLE\n" +
                         "特性：零假数据本地持久化、真实蓝牙扫描与端点管理、AGSL 晶体液态玻璃底部导航栏。",
                     style = MaterialTheme.typography.bodySmall,
                     color = InkSecondary
