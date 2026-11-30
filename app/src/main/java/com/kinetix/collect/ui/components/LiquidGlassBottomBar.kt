@@ -3,8 +3,8 @@ package com.kinetix.collect.ui.components
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.os.Build
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -27,11 +27,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,8 +57,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import com.kinetix.collect.ui.theme.InkPrimary
-import com.kinetix.collect.ui.theme.InkSecondary
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -67,13 +67,18 @@ data class GlassNavItem(
     val icon: ImageVector
 )
 
+// Apple iOS 26 Liquid Glass accent & neutral ink tokens
+private val IosGlassBlue = Color(0xFF007AFF)
+private val IosGlassInactiveInk = Color(0xFF1C1C1E).copy(alpha = 0.56f)
+
 /**
  * AGSL RuntimeShader (Android 13+ / API 33+):
- * 零模糊晶体液态玻璃水滴透镜折射着色器。
- * 仅在水滴胶囊 SDF 内部执行光学桶形放大与边缘色散 (RGB Dispersion)，
- * 不做高斯模糊，确保底层图标与文字通透明亮、无重影、无乳白雾感。
+ * 仿 Apple iOS 26 Liquid Glass 晶体水滴透镜折射着色器（零高斯模糊）：
+ * - 中心区：平滑凸透镜放大（约 1.12x），底层图标与文字锐利清晰无重影
+ * - 弯月边缘区（外圈 28%）：按表面法线陡峭向内折射 + 棱镜 RGB 色散（红/蓝边缘分离）+ 焦散提亮
+ * - 全程仅在 GPU 绘制阶段执行，不触发 Compose 重组
  */
-private const val LIQUID_GLASS_LENS_AGSL = """
+private const val IOS_LIQUID_GLASS_AGSL = """
     uniform shader content;
     uniform float2 resolution;
     uniform float2 lensCenter;
@@ -94,32 +99,37 @@ private const val LIQUID_GLASS_LENS_AGSL = """
             return content.eval(fragCoord);
         }
 
-        // Normalized depth inside droplet (0 at rim, 1 in core)
-        float edgeZone = max(cornerRadius * 0.65, 1.0);
-        float rimT = clamp(-dist / edgeZone, 0.0, 1.0);
-        float rimFactor = 1.0 - rimT;
+        // Meniscus curvature profile: 0 at flat dome core, 1 at steep glass edge
+        float edgeBand = max(cornerRadius * 0.72, 1.0);
+        float depthNorm = clamp(-dist / edgeBand, 0.0, 1.0);
+        float rim = 1.0 - depthNorm;
+        float meniscus = rim * rim;
 
-        // Smooth inward radial magnification + steep rim refraction
         float2 normDir = local / max(lensHalfSize, float2(1.0));
-        float magnify = 1.0 - (0.095 * liftAmount);
-        float rimBend = rimFactor * rimFactor * 9.5 * liftAmount;
+
+        // Crystal convex magnification in center + strong Snell bending at glass rim
+        float magnify = 1.0 - (0.115 * liftAmount);
+        float rimBend = meniscus * 11.5 * liftAmount;
         float2 refracted = lensCenter + local * magnify - normDir * rimBend;
 
-        // Subtle chromatic dispersion strictly along the curved rim
-        float dispersion = rimFactor * rimFactor * 1.9 * liftAmount;
-        float2 dispVec = normDir * dispersion;
+        // Prismatic RGB chromatic dispersion strictly along the curved rim
+        float disp = meniscus * 2.2 * liftAmount;
+        float2 dispVec = normDir * disp;
 
         half r = content.eval(clamp(refracted + dispVec, float2(0.0), resolution)).r;
         half g = content.eval(clamp(refracted, float2(0.0), resolution)).g;
         half b = content.eval(clamp(refracted - dispVec, float2(0.0), resolution)).b;
         half a = content.eval(clamp(refracted, float2(0.0), resolution)).a;
 
-        // Crystal-clear specular boost at upper-left curve
-        float spec = pow(clamp(rimFactor, 0.0, 1.0), 3.0) * 0.22 * liftAmount;
+        // Subtle luminous caustic glint on upper-left & bottom internal bounce
+        float topRim = clamp(-normDir.y, 0.0, 1.0) * pow(rim, 2.4) * 0.24 * liftAmount;
+        float bottomBounce = clamp(normDir.y, 0.0, 1.0) * pow(rim, 2.8) * 0.14 * liftAmount;
+        float glow = topRim + bottomBounce;
+
         return half4(
-            clamp(r + half(spec), half(0.0), half(1.0)),
-            clamp(g + half(spec), half(0.0), half(1.0)),
-            clamp(b + half(spec * 1.15), half(0.0), half(1.0)),
+            clamp(r + half(glow), half(0.0), half(1.0)),
+            clamp(g + half(glow * 1.04), half(0.0), half(1.0)),
+            clamp(b + half(glow * 1.18), half(0.0), half(1.0)),
             a
         );
     }
@@ -136,256 +146,286 @@ fun LiquidGlassBottomBar(
 
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
 
     var barSize by remember { mutableStateOf(IntSize.Zero) }
-    var isPressed by remember { mutableStateOf(false) }
-    var dragIndexFloat by remember { mutableFloatStateOf(selectedIndex.toFloat()) }
-    var dragVelocityStretch by remember { mutableFloatStateOf(0f) }
-    var lastHapticIndex by remember { mutableIntStateOf(selectedIndex) }
+    var activeVisualIndex by remember { mutableIntStateOf(selectedIndex) }
 
-    val targetIndexFloat = if (isPressed) dragIndexFloat else selectedIndex.toFloat()
+    // 120Hz 零重组核心：所有物理状态使用 Animatable，仅在 Canvas/graphicsLayer 绘制阶段读取
+    val dropletIndexAnim = remember { Animatable(selectedIndex.toFloat()) }
+    val lensLiftAnim = remember { Animatable(0f) }
+    val stretchXAnim = remember { Animatable(1f) }
+    val stretchYAnim = remember { Animatable(1f) }
 
-    // 120Hz spring physics for droplet translation
-    val animatedIndex by animateFloatAsState(
-        targetValue = targetIndexFloat,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "droplet_x"
-    )
-
-    // Elevation lift when user presses/drags the water-droplet lens
-    val lensLift by animateFloatAsState(
-        targetValue = if (isPressed) 1f else 0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "droplet_lift"
-    )
-
-    val stretchX by animateFloatAsState(
-        targetValue = if (isPressed) (1.06f + dragVelocityStretch.coerceIn(0f, 0.14f)) else 1.0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "droplet_stretch_x"
-    )
-
-    val stretchY by animateFloatAsState(
-        targetValue = if (isPressed) (1.08f - dragVelocityStretch.coerceIn(0f, 0.06f)) else 1.0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "droplet_stretch_y"
-    )
+    LaunchedEffect(selectedIndex) {
+        activeVisualIndex = selectedIndex
+        dropletIndexAnim.animateTo(
+            targetValue = selectedIndex.toFloat(),
+            animationSpec = spring(
+                dampingRatio = 0.68f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        )
+    }
 
     val runtimeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { RuntimeShader(LIQUID_GLASS_LENS_AGSL) }.getOrNull()
+            runCatching { RuntimeShader(IOS_LIQUID_GLASS_AGSL) }.getOrNull()
         } else {
             null
         }
     }
 
-    val dockShape = RoundedCornerShape(34.dp)
-    val horizontalInsetPx = with(density) { 6.dp.toPx() }
-    val verticalInsetPx = with(density) { 6.dp.toPx() }
+    val dockShape = remember { RoundedCornerShape(32.dp) }
+    val dockGlassBg = remember {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color(0xE0FFFFFF),
+                Color(0xCCF4F6FA),
+                Color(0xD6EEF2F8)
+            )
+        )
+    }
+    val dockRimBorder = remember {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color(0xFFFFFFFF),
+                Color(0x99E2E8F0),
+                Color(0xB3CBD5E1)
+            )
+        )
+    }
 
-    val slotWidthPx = if (barSize.width > 0) {
-        (barSize.width - horizontalInsetPx * 2f) / items.size
-    } else 0f
-
-    val dropletWidthPx = (slotWidthPx * stretchX).coerceAtLeast(1f)
-    val dropletHeightPx = ((barSize.height - verticalInsetPx * 2f) * stretchY).coerceAtLeast(1f)
-    val dropletCenterX = horizontalInsetPx + slotWidthPx * (animatedIndex + 0.5f)
-    val dropletCenterY = barSize.height / 2f
+    val horizontalInsetPx = with(density) { 5.dp.toPx() }
+    val verticalInsetPx = with(density) { 5.dp.toPx() }
+    val stroke1dp = with(density) { 1.dp.toPx() }
+    val stroke15dp = with(density) { 1.5.dp.toPx() }
+    val stroke08dp = with(density) { 0.85.dp.toPx() }
+    val inset2dp = with(density) { 2.dp.toPx() }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 22.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(68.dp)
+                .height(64.dp)
                 .shadow(
-                    elevation = 18.dp,
+                    elevation = 20.dp,
                     shape = dockShape,
-                    ambientColor = Color(0x260D0F12),
-                    spotColor = Color(0x2E0D0F12)
+                    ambientColor = Color(0x1E0D0F12),
+                    spotColor = Color(0x280D0F12)
                 )
                 .clip(dockShape)
-                // Crystal-clear translucent glass dock base (minimal haze, high clarity)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            Color(0xE8FFFFFF),
-                            Color(0xD9F6F8FC)
-                        )
-                    )
-                )
-                .border(
-                    width = 1.dp,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color(0xFFFFFFFF),
-                            Color(0x88D5DCE8)
-                        )
-                    ),
-                    shape = dockShape
-                )
+                .background(dockGlassBg)
+                .border(width = 1.dp, brush = dockRimBorder, shape = dockShape)
                 .onSizeChanged { barSize = it }
                 .pointerInput(items.size, barSize.width) {
                     if (barSize.width <= 0) return@pointerInput
+                    val innerWidth = (barSize.width - horizontalInsetPx * 2f).coerceAtLeast(1f)
+                    val slotW = innerWidth / items.size
+                    val maxIdx = (items.size - 1).toFloat()
+
+                    fun xToIndex(x: Float): Float =
+                        ((x - horizontalInsetPx) / slotW - 0.5f).coerceIn(0f, maxIdx)
+
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        isPressed = true
-                        val innerWidth = (barSize.width - horizontalInsetPx * 2f).coerceAtLeast(1f)
-                        val slotW = innerWidth / items.size
-
-                        fun xToFloatIndex(x: Float): Float {
-                            return ((x - horizontalInsetPx) / slotW - 0.5f)
-                                .coerceIn(0f, (items.size - 1).toFloat())
-                        }
-
+                        val startIdx = xToIndex(down.position.x)
                         var prevX = down.position.x
-                        dragIndexFloat = xToFloatIndex(down.position.x)
-                        val initialIdx = dragIndexFloat.roundToInt().coerceIn(0, items.lastIndex)
-                        lastHapticIndex = initialIdx
+                        var lastHaptic = startIdx.roundToInt().coerceIn(0, items.lastIndex)
+                        activeVisualIndex = lastHaptic
+
+                        // 模拟 iOS Liquid Glass 按下瞬间的水滴膨胀抬升与弹性果冻感
+                        scope.launch {
+                            lensLiftAnim.animateTo(
+                                1f,
+                                spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessHigh)
+                            )
+                        }
+                        scope.launch {
+                            dropletIndexAnim.animateTo(
+                                startIdx,
+                                spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
+                            )
+                        }
+                        scope.launch {
+                            stretchXAnim.animateTo(1.10f, spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium))
+                        }
+                        scope.launch {
+                            stretchYAnim.animateTo(1.14f, spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium))
+                        }
 
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) {
-                                val finalIdx = dragIndexFloat.roundToInt().coerceIn(0, items.lastIndex)
-                                isPressed = false
-                                dragVelocityStretch = 0f
+                                val finalIdx = xToIndex(change.position.x)
+                                    .roundToInt()
+                                    .coerceIn(0, items.lastIndex)
+                                activeVisualIndex = finalIdx
                                 onSelect(finalIdx)
+
+                                // 松手 120Hz 液体弹性回落
+                                scope.launch {
+                                    dropletIndexAnim.animateTo(
+                                        finalIdx.toFloat(),
+                                        spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMediumLow)
+                                    )
+                                }
+                                scope.launch {
+                                    lensLiftAnim.animateTo(
+                                        0f,
+                                        spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium)
+                                    )
+                                }
+                                scope.launch {
+                                    stretchXAnim.animateTo(
+                                        1f,
+                                        spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium)
+                                    )
+                                }
+                                scope.launch {
+                                    stretchYAnim.animateTo(
+                                        1f,
+                                        spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium)
+                                    )
+                                }
                                 break
                             }
-                            val dx = abs(change.position.x - prevX)
-                            prevX = change.position.x
-                            dragVelocityStretch = (dx / 45f).coerceIn(0f, 0.14f)
-                            dragIndexFloat = xToFloatIndex(change.position.x)
 
-                            val hoveredIdx = dragIndexFloat.roundToInt().coerceIn(0, items.lastIndex)
-                            if (hoveredIdx != lastHapticIndex) {
-                                lastHapticIndex = hoveredIdx
+                            val currX = change.position.x
+                            val dx = abs(currX - prevX)
+                            prevX = currX
+
+                            val targetFloat = xToIndex(currX)
+                            // 速度耦合形变：滑动越快水滴越扁长，体现液体表面张力
+                            val velStretch = (dx / 38f).coerceIn(0f, 0.16f)
+
+                            scope.launch { dropletIndexAnim.snapTo(targetFloat) }
+                            scope.launch { stretchXAnim.snapTo(1.10f + velStretch) }
+                            scope.launch { stretchYAnim.snapTo(1.14f - velStretch * 0.45f) }
+
+                            val hovered = targetFloat.roundToInt().coerceIn(0, items.lastIndex)
+                            if (hovered != lastHaptic) {
+                                lastHaptic = hovered
+                                activeVisualIndex = hovered
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         }
                     }
                 }
         ) {
-            // Resting subtle pill behind active tab when not actively dragging
-            if (barSize.width > 0 && lensLift < 0.99f) {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .zIndex(0f)
-                ) {
-                    val alphaRest = (1f - lensLift).coerceIn(0f, 1f)
-                    val restLeft = dropletCenterX - dropletWidthPx / 2f
-                    val restTop = dropletCenterY - dropletHeightPx / 2f
-                    val radius = dropletHeightPx / 2f
-
-                    // Clean resting crystal capsule (subtle cool tint + sharp top specular)
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0xFF0D0F12).copy(alpha = 0.075f * alphaRest),
-                                Color(0xFF0D0F12).copy(alpha = 0.045f * alphaRest)
-                            ),
-                            startY = restTop,
-                            endY = restTop + dropletHeightPx
-                        ),
-                        topLeft = Offset(restLeft, restTop),
-                        size = Size(dropletWidthPx, dropletHeightPx),
-                        cornerRadius = CornerRadius(radius, radius)
-                    )
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.92f * alphaRest),
-                                Color(0xFF94A3B8).copy(alpha = 0.28f * alphaRest)
-                            ),
-                            startY = restTop,
-                            endY = restTop + dropletHeightPx
-                        ),
-                        topLeft = Offset(restLeft, restTop),
-                        size = Size(dropletWidthPx, dropletHeightPx),
-                        cornerRadius = CornerRadius(radius, radius),
-                        style = Stroke(width = 1.dp.toPx())
-                    )
-                }
-            }
-
-            // Tab icons & labels layer — refracted cleanly by AGSL RuntimeShader when droplet elevates
-            val agslModifier = if (
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                runtimeShader != null &&
-                barSize.width > 0 &&
-                barSize.height > 0 &&
-                lensLift > 0.01f
+            // 1. 静态停靠态：iOS 26 轻盈透亮玻璃胶囊（位于图标下方）
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(0f)
             ) {
-                Modifier.graphicsLayer {
-                    runtimeShader.setFloatUniform(
-                        "resolution",
-                        barSize.width.toFloat(),
-                        barSize.height.toFloat()
-                    )
-                    runtimeShader.setFloatUniform("lensCenter", dropletCenterX, dropletCenterY)
-                    runtimeShader.setFloatUniform(
-                        "lensHalfSize",
-                        dropletWidthPx / 2f,
-                        dropletHeightPx / 2f
-                    )
-                    runtimeShader.setFloatUniform("cornerRadius", dropletHeightPx / 2f)
-                    runtimeShader.setFloatUniform("liftAmount", lensLift)
-                    renderEffect = RenderEffect
-                        .createRuntimeShaderEffect(runtimeShader, "content")
-                        .asComposeRenderEffect()
-                }
-            } else {
-                Modifier
+                val lift = lensLiftAnim.value
+                if (size.width <= 0f || lift >= 0.99f) return@Canvas
+
+                val alphaRest = (1f - lift).coerceIn(0f, 1f)
+                val slotW = (size.width - horizontalInsetPx * 2f) / items.size
+                val w = (slotW * stretchXAnim.value).coerceAtLeast(1f)
+                val h = ((size.height - verticalInsetPx * 2f) * stretchYAnim.value).coerceAtLeast(1f)
+                val cx = horizontalInsetPx + slotW * (dropletIndexAnim.value + 0.5f)
+                val cy = size.height / 2f
+                val left = cx - w / 2f
+                val top = cy - h / 2f
+                val radius = h / 2f
+
+                // 柔和玻璃胶囊底色（淡雅 iOS 冰蓝微光，不浑浊）
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.85f * alphaRest),
+                            Color(0xFFE8F1FF).copy(alpha = 0.55f * alphaRest)
+                        ),
+                        startY = top,
+                        endY = top + h
+                    ),
+                    topLeft = Offset(left, top),
+                    size = Size(w, h),
+                    cornerRadius = CornerRadius(radius, radius)
+                )
+                // 停靠胶囊顶部高光 + 底部微阴影描边
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.98f * alphaRest),
+                            Color(0xFF007AFF).copy(alpha = 0.14f * alphaRest),
+                            Color(0xFF94A3B8).copy(alpha = 0.25f * alphaRest)
+                        ),
+                        startY = top,
+                        endY = top + h
+                    ),
+                    topLeft = Offset(left, top),
+                    size = Size(w, h),
+                    cornerRadius = CornerRadius(radius, radius),
+                    style = Stroke(width = stroke1dp)
+                )
             }
 
+            // 2. 图标与文字层（Android 13+ 由 AGSL 着色器实时在 GPU 做零模糊凸透镜折射）
             Row(
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(1f)
-                    .then(agslModifier)
-                    .padding(horizontal = 6.dp),
+                    .graphicsLayer {
+                        val lift = lensLiftAnim.value
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            runtimeShader != null &&
+                            size.width > 0f &&
+                            size.height > 0f &&
+                            lift > 0.01f
+                        ) {
+                            val slotW = (size.width - horizontalInsetPx * 2f) / items.size
+                            val w = (slotW * stretchXAnim.value).coerceAtLeast(1f)
+                            val h = ((size.height - verticalInsetPx * 2f) * stretchYAnim.value).coerceAtLeast(1f)
+                            val cx = horizontalInsetPx + slotW * (dropletIndexAnim.value + 0.5f)
+                            val cy = size.height / 2f
+
+                            runtimeShader.setFloatUniform("resolution", size.width, size.height)
+                            runtimeShader.setFloatUniform("lensCenter", cx, cy)
+                            runtimeShader.setFloatUniform("lensHalfSize", w / 2f, h / 2f)
+                            runtimeShader.setFloatUniform("cornerRadius", h / 2f)
+                            runtimeShader.setFloatUniform("liftAmount", lift)
+                            renderEffect = RenderEffect
+                                .createRuntimeShaderEffect(runtimeShader, "content")
+                                .asComposeRenderEffect()
+                        } else {
+                            renderEffect = null
+                        }
+                    }
+                    .padding(horizontal = 5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 items.forEachIndexed { index, item ->
-                    val distanceFromDroplet = abs(animatedIndex - index)
-                    val isUnderDroplet = distanceFromDroplet < 0.5f
-                    val isActive = if (isPressed) isUnderDroplet else index == selectedIndex
-
-                    // Fallback crisp magnification on API 29-32 where AGSL is unavailable
-                    val fallbackScale = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && isPressed) {
-                        1f + (1f - distanceFromDroplet.coerceIn(0f, 1f)) * 0.13f * lensLift
-                    } else {
-                        1f
-                    }
-
-                    val tint = if (isActive) InkPrimary else InkSecondary.copy(alpha = 0.72f)
+                    val isActive = index == activeVisualIndex
+                    val tint = if (isActive) IosGlassBlue else IosGlassInactiveInk
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
                             .graphicsLayer {
-                                scaleX = fallbackScale
-                                scaleY = fallbackScale
+                                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                    val lift = lensLiftAnim.value
+                                    if (lift > 0.01f) {
+                                        val dist = abs(dropletIndexAnim.value - index).coerceIn(0f, 1f)
+                                        val s = 1f + (1f - dist) * 0.14f * lift
+                                        scaleX = s
+                                        scaleY = s
+                                    } else {
+                                        scaleX = 1f
+                                        scaleY = 1f
+                                    }
+                                }
                             },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
@@ -396,11 +436,11 @@ fun LiquidGlassBottomBar(
                             tint = tint,
                             modifier = Modifier.size(22.dp)
                         )
-                        Spacer(modifier = Modifier.height(3.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = item.label,
                             color = tint,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1
                         )
@@ -408,74 +448,91 @@ fun LiquidGlassBottomBar(
                 }
             }
 
-            // Elevated crystal water-droplet specular rim overlay (zIndex ABOVE icons when pressed/dragged)
-            if (barSize.width > 0 && lensLift > 0.01f) {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .zIndex(2f)
-                ) {
-                    val left = dropletCenterX - dropletWidthPx / 2f
-                    val top = dropletCenterY - dropletHeightPx / 2f
-                    val radius = dropletHeightPx / 2f
+            // 3. 抬升态：晶体水滴表面高光、棱镜菲涅尔边缘与底部焦散反光 (zIndex = 2f，完全悬浮于图标之上)
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(2f)
+            ) {
+                val lift = lensLiftAnim.value
+                if (size.width <= 0f || lift <= 0.01f) return@Canvas
 
-                    // Zero-blur pure transparent interior with ultra-subtle specular sheen
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.24f * lensLift),
-                                Color.Transparent,
-                                Color(0xFF0A84FF).copy(alpha = 0.06f * lensLift)
-                            ),
-                            startY = top,
-                            endY = top + dropletHeightPx
-                        ),
-                        topLeft = Offset(left, top),
-                        size = Size(dropletWidthPx, dropletHeightPx),
-                        cornerRadius = CornerRadius(radius, radius)
-                    )
+                val slotW = (size.width - horizontalInsetPx * 2f) / items.size
+                val w = (slotW * stretchXAnim.value).coerceAtLeast(1f)
+                val h = ((size.height - verticalInsetPx * 2f) * stretchYAnim.value).coerceAtLeast(1f)
+                val cx = horizontalInsetPx + slotW * (dropletIndexAnim.value + 0.5f)
+                val cy = size.height / 2f
+                val left = cx - w / 2f
+                val top = cy - h / 2f
+                val radius = h / 2f
 
-                    // Crisp outer Fresnel glass rim (top-left bright specular, bottom-right subtle cyan/violet)
-                    drawRoundRect(
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.96f * lensLift),
-                                Color(0xFFE0F2FE).copy(alpha = 0.45f * lensLift),
-                                Color(0xFF0D0F12).copy(alpha = 0.14f * lensLift),
-                                Color(0xFFC4B5FD).copy(alpha = 0.42f * lensLift)
-                            ),
-                            start = Offset(left, top),
-                            end = Offset(left + dropletWidthPx, top + dropletHeightPx)
+                // 极清透表面光泽（零乳白雾感，仅保留顶部镜面光与底部微弱焦散）
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.28f * lift),
+                            Color.Transparent,
+                            Color.Transparent,
+                            Color(0xFF38BDF8).copy(alpha = 0.10f * lift)
                         ),
-                        topLeft = Offset(left, top),
-                        size = Size(dropletWidthPx, dropletHeightPx),
-                        cornerRadius = CornerRadius(radius, radius),
-                        style = Stroke(width = 1.4.dp.toPx())
-                    )
+                        startY = top,
+                        endY = top + h
+                    ),
+                    topLeft = Offset(left, top),
+                    size = Size(w, h),
+                    cornerRadius = CornerRadius(radius, radius)
+                )
 
-                    // Inner top specular highlight arc
-                    val inset = 2.dp.toPx()
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.65f * lensLift),
-                                Color.Transparent
-                            ),
-                            startY = top + inset,
-                            endY = top + dropletHeightPx * 0.45f
+                // iOS 26 标志性棱镜菲涅尔外轮廓（左上纯白高光 -> 冰蓝 -> 右下紫青色散边）
+                drawRoundRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.98f * lift),
+                            Color(0xFFBAE6FD).copy(alpha = 0.55f * lift),
+                            Color(0xFF0D0F12).copy(alpha = 0.12f * lift),
+                            Color(0xFFC4B5FD).copy(alpha = 0.52f * lift)
                         ),
-                        topLeft = Offset(left + inset, top + inset),
-                        size = Size(
-                            (dropletWidthPx - inset * 2f).coerceAtLeast(1f),
-                            (dropletHeightPx - inset * 2f).coerceAtLeast(1f)
+                        start = Offset(left, top),
+                        end = Offset(left + w, top + h)
+                    ),
+                    topLeft = Offset(left, top),
+                    size = Size(w, h),
+                    cornerRadius = CornerRadius(radius, radius),
+                    style = Stroke(width = stroke15dp)
+                )
+
+                // 顶部弯月镜面高光弧（模拟光源从顶部打在液态玻璃表面）
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.78f * lift),
+                            Color.Transparent
                         ),
-                        cornerRadius = CornerRadius(
-                            (radius - inset).coerceAtLeast(1f),
-                            (radius - inset).coerceAtLeast(1f)
+                        startY = top + inset2dp,
+                        endY = top + h * 0.38f
+                    ),
+                    topLeft = Offset(left + inset2dp, top + inset2dp),
+                    size = Size((w - inset2dp * 2f).coerceAtLeast(1f), (h - inset2dp * 2f).coerceAtLeast(1f)),
+                    cornerRadius = CornerRadius((radius - inset2dp).coerceAtLeast(1f), (radius - inset2dp).coerceAtLeast(1f)),
+                    style = Stroke(width = stroke08dp)
+                )
+
+                // 底部内侧焦散回光（光线穿过水滴底部聚焦的柔和亮边）
+                drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.Transparent,
+                            Color.White.copy(alpha = 0.42f * lift)
                         ),
-                        style = Stroke(width = 0.9.dp.toPx())
-                    )
-                }
+                        startY = top + h * 0.55f,
+                        endY = top + h - inset2dp
+                    ),
+                    topLeft = Offset(left + inset2dp, top + inset2dp),
+                    size = Size((w - inset2dp * 2f).coerceAtLeast(1f), (h - inset2dp * 2f).coerceAtLeast(1f)),
+                    cornerRadius = CornerRadius((radius - inset2dp).coerceAtLeast(1f), (radius - inset2dp).coerceAtLeast(1f)),
+                    style = Stroke(width = stroke08dp)
+                )
             }
         }
     }

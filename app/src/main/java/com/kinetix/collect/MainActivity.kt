@@ -1,11 +1,11 @@
 package com.kinetix.collect
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,8 +26,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.kinetix.collect.data.local.TaskEntity
@@ -46,6 +49,8 @@ import com.kinetix.collect.viewmodel.MainViewModel
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestHighestRefreshRate()
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(
                 android.graphics.Color.TRANSPARENT,
@@ -69,6 +74,57 @@ class MainActivity : ComponentActivity() {
                 )
                 KinetixRootApp(vm)
             }
+        }
+    }
+
+    private fun requestHighestRefreshRate() {
+        runCatching {
+            val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+
+            val currentMode = currentDisplay.mode
+            val bestMode = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+
+            if (bestMode != null) {
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = bestMode.modeId
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabLayer(
+    visible: Boolean,
+    content: @Composable () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(if (visible) 1f else 0f)
+            .graphicsLayer {
+                alpha = if (visible) 1f else 0f
+            }
+            .then(
+                if (!visible) {
+                    Modifier.pointerInput(Unit) { /* 隐藏页不拦截触摸 */ }
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        if (visible) {
+            content()
         }
     }
 }
@@ -117,73 +173,75 @@ private fun KinetixRootApp(viewModel: MainViewModel) {
             .fillMaxSize()
             .background(CanvasAlabaster)
     ) {
-        Crossfade(
-            targetState = selectedTab,
-            label = "main_tab_crossfade",
-            modifier = Modifier.fillMaxSize()
-        ) { tab ->
-            when (tab) {
-                0 -> HomeScreen(
-                    todayMetrics = todayMetrics,
-                    selectedMode = selectedMode,
-                    claimedTasks = claimedTasks,
-                    allRecords = allRecords,
-                    activeConnection = activeConnection,
-                    onSelectMode = viewModel::setDataMode,
-                    onOpenTaskSession = { activeSessionTask = it },
-                    onCreateTaskClick = { showCreateTaskDialog = true },
-                    onJumpToDeviceTab = { selectedTab = 1 }
-                )
-
-                1 -> DeviceScreen(
-                    isScanning = isScanning,
-                    scannedDevices = scannedDevices,
-                    savedDevices = savedDevices,
-                    activeConnection = activeConnection,
-                    onStartBleScan = { viewModel.bleDeviceManager.startScan() },
-                    onStopBleScan = { viewModel.bleDeviceManager.stopScan() },
-                    onConnectBleDevice = { viewModel.connectAndSaveBleDevice(it) },
-                    onAddManualDevice = viewModel::addManualNetworkDevice,
-                    onReconnectSaved = viewModel::reconnectSavedDevice,
-                    onRemoveSaved = viewModel::removeSavedDevice,
-                    onDisconnect = { viewModel.bleDeviceManager.disconnect() }
-                )
-
-                2 -> TaskHubScreen(
-                    allTasks = allTasks,
-                    onCreateTaskClick = { showCreateTaskDialog = true },
-                    onToggleClaim = viewModel::toggleClaimTask,
-                    onDeleteTask = viewModel::deleteTask,
-                    onImportJsonUri = { uri -> viewModel.importTasksFromUri(context, uri) }
-                )
-
-                3 -> ProfileScreen(
-                    profile = operatorProfile,
-                    taskCount = allTasks.size,
-                    recordCount = allRecords.size,
-                    deviceCount = savedDevices.size,
-                    onSaveProfile = viewModel::saveOperatorProfile,
-                    onExportLogs = { viewModel.exportLogs(context) },
-                    onSignOut = viewModel::signOutOperator,
-                    onWipeAllData = viewModel::wipeAllLocalData
-                )
-            }
+        // 零销毁瞬切容器：避免 Crossfade / AnimatedContent 重建页面树造成 120Hz 掉帧
+        TabLayer(visible = selectedTab == 0) {
+            HomeScreen(
+                todayMetrics = todayMetrics,
+                selectedMode = selectedMode,
+                claimedTasks = claimedTasks,
+                allRecords = allRecords,
+                activeConnection = activeConnection,
+                onSelectMode = viewModel::setDataMode,
+                onOpenTaskSession = { activeSessionTask = it },
+                onCreateTaskClick = { showCreateTaskDialog = true },
+                onJumpToDeviceTab = { selectedTab = 1 }
+            )
         }
 
-        // Snackbar floating above the Liquid Glass dock
+        TabLayer(visible = selectedTab == 1) {
+            DeviceScreen(
+                isScanning = isScanning,
+                scannedDevices = scannedDevices,
+                savedDevices = savedDevices,
+                activeConnection = activeConnection,
+                onStartBleScan = { viewModel.bleDeviceManager.startScan() },
+                onStopBleScan = { viewModel.bleDeviceManager.stopScan() },
+                onConnectBleDevice = { viewModel.connectAndSaveBleDevice(it) },
+                onAddManualDevice = viewModel::addManualNetworkDevice,
+                onReconnectSaved = viewModel::reconnectSavedDevice,
+                onRemoveSaved = viewModel::removeSavedDevice,
+                onDisconnect = { viewModel.bleDeviceManager.disconnect() }
+            )
+        }
+
+        TabLayer(visible = selectedTab == 2) {
+            TaskHubScreen(
+                allTasks = allTasks,
+                onCreateTaskClick = { showCreateTaskDialog = true },
+                onToggleClaim = viewModel::toggleClaimTask,
+                onDeleteTask = viewModel::deleteTask,
+                onImportJsonUri = { uri -> viewModel.importTasksFromUri(context, uri) }
+            )
+        }
+
+        TabLayer(visible = selectedTab == 3) {
+            ProfileScreen(
+                profile = operatorProfile,
+                taskCount = allTasks.size,
+                recordCount = allRecords.size,
+                deviceCount = savedDevices.size,
+                onSaveProfile = viewModel::saveOperatorProfile,
+                onExportLogs = { viewModel.exportLogs(context) },
+                onSignOut = viewModel::signOutOperator,
+                onWipeAllData = viewModel::wipeAllLocalData
+            )
+        }
+
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 96.dp, start = 16.dp, end = 16.dp)
+                .zIndex(9f)
+                .padding(bottom = 92.dp, start = 16.dp, end = 16.dp)
         )
 
-        // Crystal-clear iOS Liquid Glass bottom navigation bar
         LiquidGlassBottomBar(
             items = navItems,
             selectedIndex = selectedTab,
             onSelect = { selectedTab = it },
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .zIndex(10f)
         )
     }
 
@@ -208,7 +266,6 @@ private fun KinetixRootApp(viewModel: MainViewModel) {
     }
 
     activeSessionTask?.let { task ->
-        // Refresh task snapshot from live Room flow
         val liveTask = allTasks.firstOrNull { it.id == task.id } ?: task
         CollectionSessionSheet(
             task = liveTask,
