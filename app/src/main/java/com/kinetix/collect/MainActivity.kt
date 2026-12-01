@@ -26,7 +26,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -124,6 +127,7 @@ private fun TabLayer(
 private fun KinetixRootApp(viewModel: MainViewModel) {
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val backdropLayer = rememberGraphicsLayer()
 
     val navItems = remember {
         listOf(
@@ -164,58 +168,73 @@ private fun KinetixRootApp(viewModel: MainViewModel) {
             .fillMaxSize()
             .background(CanvasAlabaster)
     ) {
-        // 零销毁瞬切容器：避免 Crossfade / AnimatedContent 重建页面树造成 120Hz 掉帧
-        TabLayer(visible = selectedTab == 0) {
-            HomeScreen(
-                todayMetrics = todayMetrics,
-                selectedMode = selectedMode,
-                claimedTasks = claimedTasks,
-                allRecords = allRecords,
-                activeConnection = activeConnection,
-                onSelectMode = viewModel::setDataMode,
-                onOpenTaskSession = { activeSessionTask = it },
-                onCreateTaskClick = { showCreateTaskDialog = true },
-                onJumpToDeviceTab = { selectedTab = 1 }
-            )
-        }
+        // 将主页面内容实时录制进 GPU backdropLayer，供底部液态玻璃实时折射滚动卡片与文字
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    if (size.width > 0f && size.height > 0f) {
+                        backdropLayer.record {
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(backdropLayer)
+                    } else {
+                        drawContent()
+                    }
+                }
+        ) {
+            TabLayer(visible = selectedTab == 0) {
+                HomeScreen(
+                    todayMetrics = todayMetrics,
+                    selectedMode = selectedMode,
+                    claimedTasks = claimedTasks,
+                    allRecords = allRecords,
+                    activeConnection = activeConnection,
+                    onSelectMode = viewModel::setDataMode,
+                    onOpenTaskSession = { activeSessionTask = it },
+                    onCreateTaskClick = { showCreateTaskDialog = true },
+                    onJumpToDeviceTab = { selectedTab = 1 }
+                )
+            }
 
-        TabLayer(visible = selectedTab == 1) {
-            DeviceScreen(
-                isScanning = isScanning,
-                scannedDevices = scannedDevices,
-                savedDevices = savedDevices,
-                activeConnection = activeConnection,
-                onStartBleScan = { viewModel.bleDeviceManager.startScan() },
-                onStopBleScan = { viewModel.bleDeviceManager.stopScan() },
-                onConnectBleDevice = { viewModel.connectAndSaveBleDevice(it) },
-                onAddManualDevice = viewModel::addManualNetworkDevice,
-                onReconnectSaved = viewModel::reconnectSavedDevice,
-                onRemoveSaved = viewModel::removeSavedDevice,
-                onDisconnect = { viewModel.bleDeviceManager.disconnect() }
-            )
-        }
+            TabLayer(visible = selectedTab == 1) {
+                DeviceScreen(
+                    isScanning = isScanning,
+                    scannedDevices = scannedDevices,
+                    savedDevices = savedDevices,
+                    activeConnection = activeConnection,
+                    onStartBleScan = { viewModel.bleDeviceManager.startScan() },
+                    onStopBleScan = { viewModel.bleDeviceManager.stopScan() },
+                    onConnectBleDevice = { viewModel.connectAndSaveBleDevice(it) },
+                    onAddManualDevice = viewModel::addManualNetworkDevice,
+                    onReconnectSaved = viewModel::reconnectSavedDevice,
+                    onRemoveSaved = viewModel::removeSavedDevice,
+                    onDisconnect = { viewModel.bleDeviceManager.disconnect() }
+                )
+            }
 
-        TabLayer(visible = selectedTab == 2) {
-            TaskHubScreen(
-                allTasks = allTasks,
-                onCreateTaskClick = { showCreateTaskDialog = true },
-                onToggleClaim = viewModel::toggleClaimTask,
-                onDeleteTask = viewModel::deleteTask,
-                onImportJsonUri = { uri -> viewModel.importTasksFromUri(context, uri) }
-            )
-        }
+            TabLayer(visible = selectedTab == 2) {
+                TaskHubScreen(
+                    allTasks = allTasks,
+                    onCreateTaskClick = { showCreateTaskDialog = true },
+                    onToggleClaim = viewModel::toggleClaimTask,
+                    onDeleteTask = viewModel::deleteTask,
+                    onImportJsonUri = { uri -> viewModel.importTasksFromUri(context, uri) }
+                )
+            }
 
-        TabLayer(visible = selectedTab == 3) {
-            ProfileScreen(
-                profile = operatorProfile,
-                taskCount = allTasks.size,
-                recordCount = allRecords.size,
-                deviceCount = savedDevices.size,
-                onSaveProfile = viewModel::saveOperatorProfile,
-                onExportLogs = { viewModel.exportLogs(context) },
-                onSignOut = viewModel::signOutOperator,
-                onWipeAllData = viewModel::wipeAllLocalData
-            )
+            TabLayer(visible = selectedTab == 3) {
+                ProfileScreen(
+                    profile = operatorProfile,
+                    taskCount = allTasks.size,
+                    recordCount = allRecords.size,
+                    deviceCount = savedDevices.size,
+                    onSaveProfile = viewModel::saveOperatorProfile,
+                    onExportLogs = { viewModel.exportLogs(context) },
+                    onSignOut = viewModel::signOutOperator,
+                    onWipeAllData = viewModel::wipeAllLocalData
+                )
+            }
         }
 
         SnackbarHost(
@@ -223,13 +242,14 @@ private fun KinetixRootApp(viewModel: MainViewModel) {
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .zIndex(9f)
-                .padding(bottom = 92.dp, start = 16.dp, end = 16.dp)
+                .padding(bottom = 96.dp, start = 16.dp, end = 16.dp)
         )
 
         LiquidGlassBottomBar(
             items = navItems,
             selectedIndex = selectedTab,
             onSelect = { selectedTab = it },
+            backdropLayer = backdropLayer,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .zIndex(10f)
