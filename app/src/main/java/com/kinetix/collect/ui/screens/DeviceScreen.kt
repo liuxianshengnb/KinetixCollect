@@ -230,7 +230,7 @@ fun DeviceScreen(
                             } else {
                                 Icon(Icons.Rounded.BluetoothSearching, null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("扫描 BLE 设备")
+                                Text("扫描蓝牙", maxLines = 1)
                             }
                         }
 
@@ -243,7 +243,7 @@ fun DeviceScreen(
                         ) {
                             Icon(Icons.Rounded.AddLink, null, tint = InkPrimary, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("手动端点", color = InkPrimary)
+                            Text("手动端点", color = InkPrimary, maxLines = 1)
                         }
                     }
                 }

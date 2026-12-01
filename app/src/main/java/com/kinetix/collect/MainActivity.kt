@@ -27,7 +27,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -111,21 +110,13 @@ private fun TabLayer(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .zIndex(if (visible) 1f else 0f)
+            .zIndex(if (visible) 2f else 0f)
+            .background(CanvasAlabaster)
             .graphicsLayer {
                 alpha = if (visible) 1f else 0f
             }
-            .then(
-                if (!visible) {
-                    Modifier.pointerInput(Unit) { /* 隐藏页不拦截触摸 */ }
-                } else {
-                    Modifier
-                }
-            )
     ) {
-        if (visible) {
-            content()
-        }
+        content()
     }
 }
 
